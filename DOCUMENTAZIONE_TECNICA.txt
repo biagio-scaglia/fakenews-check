@@ -1,0 +1,665 @@
+================================================================================
+DOCUMENTAZIONE TECNICA - VERIFICATORE NOTIZIE AI
+================================================================================
+
+Sistema di verifica notizie che utilizza Qwen 3 8B (tramite Ollama) e web 
+scraping per verificare l'autenticità delle notizie confrontandole con fonti 
+affidabili italiane.
+
+================================================================================
+1. ARCHITETTURA DEL SISTEMA
+================================================================================
+
+Il sistema è composto da due componenti principali:
+
+1.1 BACKEND (Python/Flask)
+   - Framework: Flask 3.0.0
+   - Porta: 5000
+   - Endpoint principale: /api/verify
+   - Endpoint health check: /api/health
+   - CORS abilitato per frontend React
+
+1.2 FRONTEND (React)
+   - Framework: React 18.2.0
+   - Build tool: Create React App
+   - Porta: 3000
+   - Proxy configurato per backend su localhost:5000
+
+1.3 DIPENDENZE ESTERNE
+   - Ollama: servizio locale per esecuzione modelli AI
+   - Modello AI: qwen3:8b (deve essere scaricato con 'ollama pull qwen3:8b')
+   - Connessione internet: richiesta per web scraping
+
+================================================================================
+2. COMPONENTI BACKEND
+================================================================================
+
+2.1 STRUTTURA FILE
+   backend/
+   ├── app.py              # File principale Flask con tutta la logica
+   └── requirements.txt    # Dipendenze Python
+
+2.2 DIPENDENZE PYTHON
+   - flask==3.0.0: Framework web
+   - flask-cors==4.0.0: Gestione CORS
+   - requests==2.31.0: HTTP client per web scraping
+   - beautifulsoup4==4.12.2: Parsing HTML
+   - ollama==0.1.7: Client per Ollama API
+   - python-dotenv==1.0.0: Gestione variabili ambiente
+
+2.3 FUNZIONI PRINCIPALI
+
+2.3.1 extract_text_from_url(url)
+   Scopo: Estrae il testo principale da un URL di notizia
+   Input: URL stringa
+   Output: Testo estratto (max 5000 caratteri) o None in caso di errore
+   Processo:
+     - Richiesta HTTP con headers browser-like
+     - Parsing HTML con BeautifulSoup
+     - Rimozione script e style
+     - Estrazione e pulizia testo
+     - Limite a 5000 caratteri per performance
+
+2.3.2 search_on_site(site_info, query_terms)
+   Scopo: Cerca corrispondenze su un singolo sito affidabile
+   Input: 
+     - site_info: dict con name, url, search_url
+     - query_terms: lista di parole chiave
+   Output: dict con found, matches, links, error
+   Processo:
+     - Richiesta HTTP con headers completi (User-Agent, Accept, etc.)
+     - Timeout: 8 secondi
+     - Parsing HTML con html.parser (veloce, no dipendenze C++)
+     - Ricerca termini chiave nel testo della pagina
+     - Ricerca in link e titoli (h1-h6, a)
+     - Limite a 5 link per sito
+     - Evita duplicati con set di URL
+   Ottimizzazioni:
+     - Estrazione testo ottimizzata con separator e strip
+     - Ricerca efficiente con list comprehension
+     - Gestione timeout specifica
+
+2.3.3 extract_keywords(text)
+   Scopo: Estrae parole chiave dal testo usando Qwen 3 8B
+   Input: Testo della notizia
+   Output: Lista di 5-10 parole chiave
+   Processo:
+     - Costruzione prompt per Qwen
+     - Chiamata a ollama.generate con modello qwen3:8b
+     - Parsing risposta (parole separate da virgole)
+     - Fallback: estrazione manuale se Qwen fallisce
+       * Regex per parole >= 4 caratteri
+       * Rimozione stopwords comuni italiani
+   Fallback:
+     - Se Qwen non disponibile, usa estrazione manuale
+     - Stopwords rimosse: questo, quello, questa, quella, quando, dove, 
+       come, perché, anche, solo, tutti, tutte
+
+2.3.4 analyze_with_qwen(news_text, search_results)
+   Scopo: Analizza risultati ricerca e determina se notizia è verificata
+   Input:
+     - news_text: Testo notizia originale
+     - search_results: Lista risultati ricerca per ogni sito
+   Output: dict con is_verified, confidence, reasoning, sources_found
+   Processo:
+     - Costruzione prompt dettagliato per Qwen
+     - Include notizia, risultati ricerca, siti trovati
+     - Chiamata a ollama.generate
+     - Tentativo parsing JSON dalla risposta
+     - Fallback: analisi semplice basata su numero fonti trovate
+   Logica fallback:
+     - is_verified: True se almeno 1 fonte trovata
+     - confidence: "alta" se >=3 fonti, "media" se >=1, "bassa" altrimenti
+     - sources_found: lista nomi siti dove trovata
+
+2.3.5 verify_news() - Endpoint Flask
+   Scopo: Endpoint principale per verificare una notizia
+   Metodo: POST
+   Route: /api/verify
+   Input JSON:
+     {
+       "news": "testo notizia" (opzionale),
+       "url": "url notizia" (opzionale)
+     }
+   Output JSON:
+     {
+       "success": true,
+       "news_text": "testo processato",
+       "keywords": ["parola1", "parola2", ...],
+       "search_results": [...],
+       "analysis": {...}
+     }
+   Processo:
+     1. Validazione input (almeno uno tra news o url)
+     2. Validazione URL se fornito (verifica netloc)
+     3. Estrazione testo da URL se fornito
+     4. Validazione lunghezza testo (minimo 20 caratteri)
+     5. Estrazione parole chiave con Qwen
+     6. Ricerca parallela su 9 siti affidabili
+     7. Analisi risultati con Qwen
+     8. Ritorno risultati completi
+   Gestione errori:
+     - 400: Input non valido
+     - 500: Errore interno
+     - Timeout gestiti per ogni fase
+
+2.4 FONTI AFFIDABILI CONFIGURATE
+
+TRUSTED_SOURCES = [
+    {"name": "ANSA", "url": "https://www.ansa.it", 
+     "search_url": "https://www.ansa.it/sito/notizie/cronaca/cronaca.shtml"},
+    {"name": "Sky TG24", "url": "https://tg24.sky.it", 
+     "search_url": "https://tg24.sky.it"},
+    {"name": "Il Sole 24 Ore", "url": "https://www.ilsole24ore.com", 
+     "search_url": "https://www.ilsole24ore.com"},
+    {"name": "Rai News 24", "url": "https://www.rainews.it", 
+     "search_url": "https://www.rainews.it"},
+    {"name": "Corriere della Sera", "url": "https://www.corriere.it", 
+     "search_url": "https://www.corriere.it"},
+    {"name": "La Repubblica", "url": "https://www.repubblica.it", 
+     "search_url": "https://www.repubblica.it"},
+    {"name": "Il Post", "url": "https://www.ilpost.it", 
+     "search_url": "https://www.ilpost.it"},
+    {"name": "Punto Informatico", "url": "https://www.punto-informatico.it", 
+     "search_url": "https://www.punto-informatico.it"},
+    {"name": "Quotidiano.net", "url": "https://www.quotidiano.net", 
+     "search_url": "https://www.quotidiano.net"},
+]
+
+Modificare questa lista in app.py per aggiungere/rimuovere fonti.
+
+================================================================================
+3. OTTIMIZZAZIONI PERFORMANCE BACKEND
+================================================================================
+
+3.1 PARALLELIZZAZIONE RICERCHE
+   - Utilizzo ThreadPoolExecutor per eseguire ricerche in parallelo
+   - Max 5 worker simultanei (configurabile)
+   - Riduce tempo totale da ~45-60s a ~15-25s (60% più veloce)
+   - Implementazione:
+     * ThreadPoolExecutor con max_workers=5
+     * as_completed per gestire risultati man mano che arrivano
+     * Timeout di 15 secondi per ogni richiesta parallela
+     * Gestione errori per ogni thread
+
+3.2 TIMEOUT OTTIMIZZATI
+   - Timeout per sito: 8 secondi (ridotto da 10)
+   - Timeout totale richiesta parallela: 15 secondi
+   - Timeout richiesta HTTP: 8 secondi
+   - Gestione specifica per requests.Timeout
+
+3.3 PARSING HTML OTTIMIZZATO
+   - Uso html.parser (nativo Python, no dipendenze C++)
+   - Estrazione testo con separator=' ' e strip=True
+   - Ricerca efficiente con list comprehension
+   - Limite risultati: 5 link per sito
+
+3.4 HEADERS HTTP OTTIMIZZATI
+   Headers completi per sembrare browser reale:
+   - User-Agent: Mozilla/5.0...
+   - Accept: text/html,application/xhtml+xml...
+   - Accept-Language: it-IT,it;q=0.9...
+   - Accept-Encoding: gzip, deflate, br
+   - Connection: keep-alive (riutilizzo connessioni)
+   - Upgrade-Insecure-Requests: 1
+
+3.5 GESTIONE MEMORIA
+   - Limite caratteri estratti: 5000
+   - Limite matches: 5 per sito
+   - Limite links: 5 per sito
+   - Set per evitare URL duplicati
+   - Limite lunghezza messaggi errore: 100 caratteri
+
+3.6 ERROR HANDLING
+   - Gestione specifica per requests.Timeout
+   - Try/except per ogni fase critica
+   - Logging dettagliato con print
+   - Ritorno errori strutturati nel JSON response
+
+================================================================================
+4. COMPONENTI FRONTEND
+================================================================================
+
+4.1 STRUTTURA FILE
+   frontend/
+   ├── public/
+   │   └── index.html          # HTML base
+   ├── src/
+   │   ├── index.js           # Entry point React
+   │   ├── index.css          # Stili globali
+   │   ├── App.js             # Componente principale
+   │   └── App.css            # Stili componente
+   └── package.json           # Dipendenze Node.js
+
+4.2 DIPENDENZE NODE.JS
+   - react: ^18.2.0
+   - react-dom: ^18.2.0
+   - react-scripts: 5.0.1 (Create React App)
+   - axios: ^1.6.0 (HTTP client)
+
+4.3 COMPONENTE APP.JS
+
+4.3.1 State Management
+   - newsText: stringa - Testo notizia inserito
+   - newsUrl: stringa - URL notizia inserito
+   - loading: boolean - Stato caricamento
+   - results: object|null - Risultati verifica
+   - error: string|null - Messaggio errore
+   - inputMode: 'text'|'url' - Modalità input selezionata
+
+4.3.2 Funzioni Principali
+
+handleVerify()
+   Scopo: Gestisce invio richiesta verifica
+   Ottimizzazioni:
+     - useCallback per evitare ricreazione ad ogni render
+     - Validazione input prima di inviare
+     - Reset error e results prima di nuova richiesta
+     - Timeout axios: 120000ms (2 minuti)
+     - Gestione errori specifica per timeout
+   Flusso:
+     1. Validazione input
+     2. Set loading=true, error=null, results=null
+     3. Costruzione payload in base a inputMode
+     4. POST a /api/verify
+     5. Set results o error
+     6. Set loading=false
+
+getConfidenceColor(confidence)
+   Scopo: Ritorna colore in base a livello fiducia
+   Input: 'alta'|'media'|'bassa'
+   Output: Codice colore hex
+   Ottimizzazioni: useCallback
+
+isFormValid
+   Scopo: Determina se form è valido per submit
+   Calcolo: useMemo per evitare ricalcoli inutili
+   Logica: newsText o newsUrl devono avere contenuto
+
+handleKeyPress(e)
+   Scopo: Gestisce keyboard shortcuts
+   Shortcut: Ctrl+Enter (Cmd+Enter su Mac) per verificare
+   Solo in modalità testo
+
+4.3.3 UI Components
+
+Header
+   - Titolo: "🔍 Verificatore Notizie"
+   - Sottotitolo: Descrizione funzionalità
+   - Stile: Gradient background, glassmorphism
+
+Mode Selector
+   - Due bottoni: "Testo" e "URL"
+   - Toggle attivo/inattivo
+   - Reset campi quando si cambia modalità
+
+Input Area
+   - Textarea per modalità testo (8 righe)
+   - Input URL per modalità URL
+   - Placeholder informativi
+   - Disabilitato durante loading
+
+Verify Button
+   - Testo dinamico: "Verifica Notizia" / "Verifica in corso..."
+   - Disabilitato se form non valido o loading
+   - Animazione pulse durante loading
+   - Effetto hover con trasformazione
+
+Results Section
+   - Analysis Card: Risultato principale
+     * Status badge (Verificata/Non Verificata)
+     * Confidence badge (colore dinamico)
+     * Reasoning: spiegazione analisi
+     * Sources found: lista fonti trovate
+   - Keywords Section: Parole chiave estratte
+     * Tag colorati con gradient
+     * Hover effect
+   - Sources Section: Risultati per ogni fonte
+     * Grid responsive
+     * Card per ogni fonte
+     * Link agli articoli trovati
+     * Status visivo (trovata/non trovata)
+
+Error Message
+   - Banner rosso con icona warning
+   - Animazione shake
+   - Testo errore dettagliato
+
+4.4 OTTIMIZZAZIONI PERFORMANCE FRONTEND
+
+4.4.1 React Hooks
+   - useCallback: handleVerify, getConfidenceColor, handleKeyPress
+   - useMemo: isFormValid
+   - Evita re-render inutili
+
+4.4.2 CSS Ottimizzazioni
+   - Variabili CSS (--primary-color, etc.) per consistenza
+   - Animazioni hardware-accelerated (transform, opacity)
+   - Transizioni con cubic-bezier ottimizzate
+   - Scrollbar personalizzata
+   - Media queries per responsive
+
+4.4.3 Accessibilità
+   - Attributi ARIA: aria-label, role="alert"
+   - Supporto navigazione tastiera
+   - Focus states visibili
+   - Contrasto colori WCAG compliant
+
+4.4.4 UX Miglioramenti
+   - Keyboard shortcut: Ctrl+Enter
+   - Suggerimento visivo per shortcut
+   - Loading states chiari
+   - Error messages informativi
+   - Animazioni smooth per transizioni
+
+================================================================================
+5. STILI CSS
+================================================================================
+
+5.1 VARIABILI CSS (--root)
+   Colori:
+   - --primary-color: #0066cc
+   - --primary-dark: #0052a3
+   - --primary-light: #e6f2ff
+   - --success-color: #10b981
+   - --warning-color: #f59e0b
+   - --error-color: #ef4444
+   - --text-primary: #1f2937
+   - --text-secondary: #4b5563
+   - --text-light: #6b7280
+   - --bg-primary: #ffffff
+   - --bg-secondary: #f9fafb
+   - --border-color: #e5e7eb
+
+   Ombre:
+   - --shadow-sm: 0 1px 2px...
+   - --shadow-md: 0 4px 6px...
+   - --shadow-lg: 0 10px 15px...
+   - --shadow-xl: 0 20px 25px...
+
+   Border Radius:
+   - --radius-sm: 8px
+   - --radius-md: 12px
+   - --radius-lg: 16px
+   - --radius-xl: 20px
+
+   Transizioni:
+   - --transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1)
+
+5.2 ANIMAZIONI
+   - fadeIn: Opacity e translateY per entrata elementi
+   - slideDown: Header con slide dall'alto
+   - slideUp: Input section con slide dal basso
+   - shake: Error message con vibrazione
+   - pulse: Loading button con pulsazione
+
+5.3 RESPONSIVE DESIGN
+   Breakpoints:
+   - max-width: 768px (tablet)
+   - max-width: 480px (mobile)
+   
+   Adattamenti:
+   - Header: padding e font-size ridotti
+   - Sources grid: 1 colonna su mobile
+   - Mode selector: colonna su mobile
+   - Verification status: colonna su mobile
+
+================================================================================
+6. FLUSSO DI ESECUZIONE
+================================================================================
+
+6.1 FLUSSO COMPLETO VERIFICA
+
+1. UTENTE INSERISCE NOTIZIA
+   - Modalità testo: inserisce testo direttamente
+   - Modalità URL: inserisce URL notizia
+   - Clicca "Verifica Notizia" o Ctrl+Enter
+
+2. FRONTEND VALIDA INPUT
+   - Verifica che almeno uno tra newsText o newsUrl sia presente
+   - Costruisce payload JSON in base a inputMode
+   - Set loading=true
+
+3. FRONTEND INVIA RICHIESTA
+   - POST a http://localhost:5000/api/verify
+   - Payload: {"news": "...", "url": "..."}
+   - Timeout: 120 secondi
+
+4. BACKEND RICEVE RICHIESTA
+   - Valida input (almeno uno tra news/url)
+   - Valida URL se fornito (verifica netloc)
+   - Se URL: estrae testo con extract_text_from_url()
+   - Valida lunghezza testo (minimo 20 caratteri)
+
+5. BACKEND ESTRAE PAROLE CHIAVE
+   - Chiama extract_keywords() con testo notizia
+   - Qwen analizza testo e estrae 5-10 parole chiave
+   - Fallback: estrazione manuale se Qwen fallisce
+
+6. BACKEND RICERCA SU FONTI AFFIDABILI
+   - ThreadPoolExecutor con 5 worker
+   - Per ogni fonte in TRUSTED_SOURCES:
+     * Esegue search_on_site() in parallelo
+     * Timeout 8 secondi per sito
+     * Cerca keywords in testo pagina
+     * Cerca keywords in link e titoli
+     * Ritorna matches e links trovati
+   - Attende completamento tutte le ricerche (max 15s)
+
+7. BACKEND ANALIZZA RISULTATI
+   - Chiama analyze_with_qwen() con:
+     * Testo notizia originale
+     * Risultati ricerca per ogni fonte
+   - Qwen analizza e determina:
+     * is_verified: True/False
+     * confidence: "alta"/"media"/"bassa"
+     * reasoning: spiegazione
+     * sources_found: lista fonti dove trovata
+   - Fallback: logica semplice se Qwen fallisce
+
+8. BACKEND RITORNA RISULTATI
+   - JSON response con:
+     * success: true
+     * news_text: testo processato
+     * keywords: lista parole chiave
+     * search_results: array risultati per fonte
+     * analysis: oggetto analisi completa
+
+9. FRONTEND RICEVE RISULTATI
+   - Set results=response.data
+   - Set loading=false
+   - Renderizza risultati:
+     * Analysis card con status e confidence
+     * Keywords section con tag
+     * Sources section con grid di card
+
+10. UTENTE VISUALIZZA RISULTATI
+    - Vede se notizia è verificata o no
+    - Vede livello di fiducia
+    - Vede spiegazione analisi
+    - Vede fonti dove trovata
+    - Può cliccare link agli articoli
+
+================================================================================
+7. INSTALLAZIONE E CONFIGURAZIONE
+================================================================================
+
+7.1 PREREQUISITI
+   - Python 3.8 o superiore
+   - Node.js 16 o superiore
+   - Ollama installato e in esecuzione
+   - Connessione internet attiva
+
+7.2 INSTALLAZIONE OLLAMA
+   1. Scaricare da https://ollama.ai
+   2. Installare Ollama
+   3. Avviare servizio: ollama serve
+   4. Scaricare modello: ollama pull qwen3:8b
+   5. Verificare: ollama list (deve mostrare qwen3:8b)
+
+7.3 INSTALLAZIONE BACKEND
+   cd backend
+   pip install -r requirements.txt
+   
+   Nota: Su Windows, se lxml dà errori di compilazione, è stato rimosso
+   dalle dipendenze. BeautifulSoup4 funziona con html.parser nativo.
+
+7.4 INSTALLAZIONE FRONTEND
+   cd frontend
+   npm install
+
+7.5 AVVIO SISTEMA
+
+   Terminale 1 - Backend:
+   cd backend
+   python app.py
+   Server disponibile su http://localhost:5000
+
+   Terminale 2 - Frontend:
+   cd frontend
+   npm start
+   App disponibile su http://localhost:3000
+
+   Verificare che Ollama sia in esecuzione:
+   - Ollama serve (se non già avviato)
+   - Verificare modello: ollama list
+
+7.6 CONFIGURAZIONE
+
+   Modificare fonti affidabili:
+   - File: backend/app.py
+   - Variabile: TRUSTED_SOURCES
+   - Formato: {"name": "...", "url": "...", "search_url": "..."}
+
+   Modificare timeout:
+   - Backend: timeout in search_on_site() e ThreadPoolExecutor
+   - Frontend: timeout in axios.post() in App.js
+
+   Modificare numero worker paralleli:
+   - File: backend/app.py
+   - In verify_news(): ThreadPoolExecutor(max_workers=5)
+   - Aumentare per più parallelismo (max consigliato: 10)
+
+================================================================================
+8. GESTIONE ERRORI
+================================================================================
+
+8.1 ERRORI BACKEND
+
+   Errore: "Fornisci un testo o un URL della notizia"
+   Causa: Entrambi i campi news e url sono vuoti
+   Soluzione: Inserire almeno uno dei due
+
+   Errore: "Impossibile estrarre il testo dall'URL fornito"
+   Causa: URL non raggiungibile o formato non valido
+   Soluzione: Verificare URL e connessione internet
+
+   Errore: "Il testo della notizia è troppo corto"
+   Causa: Testo estratto < 20 caratteri
+   Soluzione: Fornire notizia più completa
+
+   Errore: Timeout nella richiesta
+   Causa: Sito non risponde entro 8 secondi
+   Soluzione: Riprovare più tardi, sito potrebbe essere sovraccarico
+
+   Errore: Ollama non disponibile
+   Causa: Ollama non in esecuzione o modello non trovato
+   Soluzione: 
+     - Verificare: ollama serve
+     - Verificare modello: ollama list
+     - Scaricare modello: ollama pull qwen3:8b
+
+8.2 ERRORI FRONTEND
+
+   Errore: "Errore durante la verifica. Assicurati che il backend sia in esecuzione"
+   Causa: Backend non raggiungibile su localhost:5000
+   Soluzione:
+     - Verificare che backend sia avviato
+     - Verificare porta 5000 non occupata
+     - Verificare CORS configurato
+
+   Errore: "La richiesta sta impiegando troppo tempo"
+   Causa: Timeout 120 secondi superato
+   Soluzione: Riprovare, potrebbe essere problema temporaneo
+
+8.3 LOGGING
+
+   Backend stampa su console:
+   - "Estrazione parole chiave..."
+   - "Parole chiave estratte: [...]"
+   - "Ricerca su siti affidabili..."
+   - "Ricerca su [Nome Sito]..."
+   - "✓ Completata ricerca su [Nome Sito]"
+   - "✗ Errore su [Nome Sito]: [errore]"
+   - "Analisi con Qwen..."
+
+   Frontend stampa su console browser (F12):
+   - Errori axios
+   - Errori React
+
+================================================================================
+9. LIMITAZIONI E CONSIDERAZIONI
+================================================================================
+
+9.1 LIMITAZIONI TECNICHE
+   - Web scraping può essere bloccato da protezioni anti-bot
+   - Alcuni siti potrebbero richiedere JavaScript (non supportato)
+   - Timeout possono verificarsi con siti lenti
+   - Qwen richiede almeno 8GB RAM disponibili
+   - Modello locale: dipende da hardware disponibile
+
+9.2 ACCURATEZZA
+   - Verifica basata su corrispondenze testuali, non analisi semantica profonda
+   - Falsi positivi possibili se keywords generiche
+   - Falsi negativi possibili se notizia molto recente
+   - Dipende da disponibilità contenuti su fonti affidabili
+
+9.3 PERFORMANCE
+   - Tempo medio verifica: 15-25 secondi
+   - Dipende da velocità connessione internet
+   - Dipende da carico siti sorgente
+   - Dipende da velocità Ollama (hardware dipendente)
+
+9.4 SICUREZZA
+   - Sistema locale, dati non inviati a server esterni (tranne fonti)
+   - Ollama esegue localmente
+   - Nessun dato personale memorizzato
+   - Web scraping rispetta robots.txt (se implementato)
+
+================================================================================
+10. SVILUPPI FUTURI POSSIBILI
+================================================================================
+
+10.1 FUNZIONALITÀ
+   - Cache risultati per evitare ricerche duplicate
+   - Database per storico verifiche
+   - Progress bar in tempo reale durante verifica
+   - WebSockets per aggiornamenti live
+   - Supporto per più lingue
+   - Export risultati in PDF/CSV
+
+10.2 OTTIMIZZAZIONI
+   - Redis per caching
+   - CDN per asset statici
+   - Service Workers per offline
+   - Lazy loading risultati
+   - Virtual scrolling per liste lunghe
+   - Compressione risposte API
+
+10.3 MIGLIORAMENTI AI
+   - Fine-tuning modello su dataset italiano
+   - Analisi semantica più profonda
+   - Rilevamento bias e tono
+   - Confronto con multiple versioni notizia
+
+10.4 UI/UX
+   - Dark mode
+   - Tema personalizzabile
+   - Animazioni più elaborate
+   - Feedback visivo migliorato
+   - Tutorial interattivo
+
+================================================================================
+FINE DOCUMENTAZIONE TECNICA
+================================================================================
+
